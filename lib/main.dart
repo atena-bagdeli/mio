@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:io' show Directory, File, Platform;
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:audio_metadata_reader/audio_metadata_reader.dart'
+    show readMetadata;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
@@ -97,6 +100,13 @@ class Song {
   final String? uri;
 
   const Song(this.title, this.artist, this.duration, {this.id = 0, this.uri});
+
+  /// مسیر فایل روی دیسک (فقط برای آهنگ‌هایی که آدرس file:// دارند، مثل ویندوز)
+  String? get filePath {
+    final u = uri;
+    if (u == null || !u.startsWith('file:')) return null;
+    return Uri.parse(u).toFilePath();
+  }
 }
 
 /// آهنگ‌های نمونه (فقط وقتی روی اندروید نیستی یا آهنگی در دسترس نیست)
@@ -144,11 +154,26 @@ final OnAudioQuery _audioQuery = OnAudioQuery();
 final Map<int, Uint8List?> _artDone = {};
 final Map<int, Future<Uint8List?>> _artPending = {};
 
-Future<Uint8List?> loadArtwork(int id) {
+bool get _onWindows =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+bool get _onAndroid =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+Future<Uint8List?> loadArtwork(Song s) {
+  final id = s.id;
   return _artPending.putIfAbsent(id, () async {
     try {
-      final b = await _audioQuery.queryArtwork(id, ArtworkType.AUDIO,
-          size: 400);
+      Uint8List? b;
+      if (_onWindows) {
+        // روی ویندوز کاور از تگ داخل خود فایل خوانده می‌شود
+        final p = s.filePath;
+        if (p != null) {
+          final md = await readMetadata(File(p), getImage: true);
+          if (md.pictures.isNotEmpty) b = md.pictures.first.bytes;
+        }
+      } else {
+        b = await _audioQuery.queryArtwork(id, ArtworkType.AUDIO, size: 400);
+      }
       _artDone[id] = b;
       if (_artDone.length > 400) {
         final old = _artDone.keys.first;
@@ -190,14 +215,18 @@ class MioState extends ChangeNotifier {
   int _token = 0;
   DateTime _lastNotify = DateTime.fromMillisecondsSinceEpoch(0);
 
+  /// مدت واقعی آهنگ‌هایی که تگ مدت نداشتند (از خود پلیر گرفته می‌شود)
+  final Map<int, Duration> _realDur = {};
+
   Song get song => songs[current];
   bool get _real => song.uri != null;
   Duration get elapsed => position.value;
+  Duration get total => _realDur[song.id] ?? song.duration;
 
   double get progress {
-    final total = song.duration.inMilliseconds;
-    if (total <= 0) return 0;
-    return (position.value.inMilliseconds / total).clamp(0.0, 1.0);
+    final t = total.inMilliseconds;
+    if (t <= 0) return 0;
+    return (position.value.inMilliseconds / t).clamp(0.0, 1.0);
   }
 
   // ----------------------------- ذخیره‌سازی --------------------------------
@@ -243,7 +272,11 @@ class MioState extends ChangeNotifier {
   // ------------------------- خواندن آهنگ‌های گوشی ---------------------------
 
   Future<void> loadLibrary() async {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+    if (_onWindows) {
+      await _loadWindowsLibrary();
+      return;
+    }
+    if (!_onAndroid) {
       libraryStatus = LibraryStatus.demo;
       return;
     }
@@ -285,6 +318,99 @@ class MioState extends ChangeNotifier {
     } catch (_) {
       libraryStatus = LibraryStatus.error;
     }
+  }
+
+  // ---------------------- خواندن آهنگ‌های ویندوز ----------------------------
+
+  static const _audioExts = [
+    '.mp3',
+    '.flac',
+    '.m4a',
+    '.aac',
+    '.wav',
+    '.ogg',
+    '.opus',
+    '.wma',
+  ];
+
+  /// پوشه‌ی Music کاربر (مثلاً C:\Users\awtxa\Music) را با همه زیرپوشه‌ها اسکن می‌کند
+  Future<void> _loadWindowsLibrary() async {
+    try {
+      final home = Platform.environment['USERPROFILE'];
+      if (home == null || home.isEmpty) {
+        libraryStatus = LibraryStatus.error;
+        return;
+      }
+      final dir = Directory('$home\\Music');
+      if (!await dir.exists()) {
+        libraryStatus = LibraryStatus.empty;
+        return;
+      }
+
+      final files = <File>[];
+      await for (final e
+          in dir.list(recursive: true, followLinks: false).handleError((_) {})) {
+        if (e is File) {
+          final p = e.path.toLowerCase();
+          if (_audioExts.any(p.endsWith)) files.add(e);
+        }
+      }
+
+      final list = <Song>[];
+      for (var i = 0; i < files.length; i += 24) {
+        final chunk = files.sublist(i, math.min(i + 24, files.length));
+        final res = await Future.wait(chunk.map(_songFromFile));
+        list.addAll(res.whereType<Song>());
+      }
+
+      list.sort(
+          (x, y) => x.title.toLowerCase().compareTo(y.title.toLowerCase()));
+      if (list.isEmpty) {
+        libraryStatus = LibraryStatus.empty;
+        return;
+      }
+      await _stopPlayback();
+      songs = list;
+      artists = _artistsOf(list);
+      libraryStatus = LibraryStatus.ready;
+      applySaved();
+      notifyListeners();
+    } catch (_) {
+      libraryStatus = LibraryStatus.error;
+    }
+  }
+
+  Future<Song?> _songFromFile(File f) async {
+    String? title;
+    String? artist;
+    Duration? dur;
+    try {
+      final md = await readMetadata(f, getImage: false);
+      title = md.title;
+      artist = md.artist;
+      dur = md.duration;
+    } catch (_) {
+      // فایل تگ ندارد؛ از اسم فایل استفاده می‌شود
+    }
+    final base = f.path.split(RegExp(r'[\\/]')).last;
+    final dot = base.lastIndexOf('.');
+    final stem = dot > 0 ? base.substring(0, dot) : base;
+    final t = (title == null || title.trim().isEmpty) ? stem : title.trim();
+    final a = (artist == null || artist.trim().isEmpty)
+        ? 'Unknown artist'
+        : artist.trim();
+    return Song(t, a, dur ?? Duration.zero,
+        id: _stableId(f.path), uri: Uri.file(f.path).toString());
+  }
+
+  /// شناسه‌ی پایدار از روی مسیر فایل (تا علاقه‌مندی‌ها بعد از بستن برنامه بمانند)
+  int _stableId(String s) {
+    var h = 0x811c9dc5;
+    for (final c in s.codeUnits) {
+      h ^= c;
+      h = (h * 0x01000193) & 0xFFFFFFFF;
+    }
+    return h & 0x7FFFFFFF;
   }
 
   Future<void> _stopPlayback() async {
@@ -342,7 +468,7 @@ class MioState extends ChangeNotifier {
     if (v) {
       _timer = Timer.periodic(const Duration(milliseconds: 500), (_) {
         position.value += const Duration(milliseconds: 500);
-        if (position.value >= song.duration) next();
+        if (position.value >= total) next();
       });
     }
     notifyListeners();
@@ -356,8 +482,10 @@ class MioState extends ChangeNotifier {
     notifyListeners();
     try {
       final p = _ensurePlayer();
-      await p.setAudioSource(AudioSource.uri(Uri.parse(song.uri!)));
+      final dur =
+          await p.setAudioSource(AudioSource.uri(Uri.parse(song.uri!)));
       if (t != _token) return;
+      if (dur != null && dur > Duration.zero) _realDur[song.id] = dur;
       _loaded = current;
       unawaited(p.play());
     } catch (_) {
@@ -425,7 +553,7 @@ class MioState extends ChangeNotifier {
   }
 
   void seekFraction(double f) {
-    final d = song.duration * f.clamp(0.0, 1.0);
+    final d = total * f.clamp(0.0, 1.0);
     position.value = d;
     if (_real && _loaded == current) _player?.seek(d);
   }
@@ -717,7 +845,8 @@ class SongCover extends StatelessWidget {
     );
     if (index >= songs.length || songs[index].uri == null) return fallback;
 
-    final id = songs[index].id;
+    final song = songs[index];
+    final id = song.id;
     Widget image(Uint8List? bytes) {
       if (bytes == null || bytes.isEmpty) return fallback;
       return ClipRRect(
@@ -736,7 +865,7 @@ class SongCover extends StatelessWidget {
 
     if (_artDone.containsKey(id)) return image(_artDone[id]);
     return FutureBuilder<Uint8List?>(
-      future: loadArtwork(id),
+      future: loadArtwork(song),
       builder: (_, snap) => image(snap.data),
     );
   }
@@ -873,7 +1002,8 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
             'MIO needs access to your music to find your songs. Please allow it, then tap Play again. If no dialog appears: Settings > Apps > MIO > Permissions.';
         break;
       case LibraryStatus.empty:
-        message = 'No songs were found on this phone.';
+        message =
+            'No songs were found. On Windows, put your music in your Music folder.';
         break;
       case LibraryStatus.error:
         message = 'Something went wrong while reading your music.';
